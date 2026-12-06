@@ -1,0 +1,6 @@
+/bin/
+/data/
+*.key
+*.exe
+.dart_tool/
+build/
