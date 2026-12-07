@@ -103,10 +103,8 @@ class BytecodeBackend implements PatchBackend {
 
   static Future<ModuleStore> _locate() async {
     if (Platform.isIOS) {
-      final home = Platform.environment['HOME'];
-      if (home == null || home.isEmpty) throw StateError('no HOME directory');
       return ModuleStore(
-        Directory('$home/Library/Application Support/patchline'),
+        Directory('${iosHome()}/Library/Application Support/patchline'),
         iosReleaseVersion(File(Platform.resolvedExecutable).parent),
       );
     }
@@ -179,6 +177,21 @@ class BytecodeBackend implements PatchBackend {
     required Uint8List message,
     required Uint8List signature,
   }) async => mldsa.verifyMldsa65(publicKey: publicKey, message: message, signature: signature);
+}
+
+/// The app's data container on iOS. Dart has no environment variables on
+/// iOS (seen on an iPhone: `HOME` is not there), so this is worked out from
+/// the temporary directory, which iOS places at `<container>/tmp`.
+String iosHome({String? temp, Map<String, String>? environment}) {
+  var tmp = temp ?? Directory.systemTemp.path;
+  while (tmp.length > 1 && tmp.endsWith('/')) {
+    tmp = tmp.substring(0, tmp.length - 1);
+  }
+  final cut = tmp.lastIndexOf('/');
+  if (cut > 0 && tmp.substring(cut + 1) == 'tmp') return tmp.substring(0, cut);
+  final home = (environment ?? Platform.environment)['HOME'];
+  if (home != null && home.isNotEmpty) return home;
+  throw StateError('cannot find the app container (temporary directory: $tmp)');
 }
 
 /// The version of the app in [bundle] as `name+build`, read from its

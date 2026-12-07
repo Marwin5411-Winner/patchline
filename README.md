@@ -11,7 +11,7 @@ You run the server in your own infrastructure and hold the signing key yourself.
 | Server (`cmd/patchline-server`) | Works. Many apps, a token per app with roles, audit log. One process, state in memory and on disk; see [Limits](#limits) |
 | CLI (`cmd/patchline`) | Works; publishes straight from an APK or App Bundle |
 | Android SDK (`sdk/flutter`) | Works on an x86_64 emulator (Android 15). Not yet run on an ARM phone |
-| iOS | Patches for iOS are Dart bytecode run by an interpreter. The whole path works on Android with the engine and Dart code iOS would use. **Not yet run on an iPhone**; needs a Mac and Flutter's master channel. See [docs/ios.md](docs/ios.md) |
+| iOS | Patches for iOS are Dart bytecode run by an interpreter. **Run on an iPhone**: install, run, rollback and a second patch; the fuller test has only run on Android with the same engine and Dart code. Needs a Mac and Flutter's master channel. See [docs/ios.md](docs/ios.md) |
 | Device test (`cmd/patchline-devicetest`) | One command against any attached Android device, for both kinds of patch |
 | Web dashboard | Not built. The API it would use is in [docs/api.md](docs/api.md) |
 

@@ -30,4 +30,12 @@ void main() {
       expect(iosReleaseVersion(bundle), '2.3.1+417', reason: form);
     }
   });
+
+  test('the app container is found from the temporary directory', () {
+    const box = '/private/var/mobile/Containers/Data/Application/6F1C';
+    expect(iosHome(temp: '$box/tmp/', environment: {}), box);
+    expect(iosHome(temp: '$box/tmp', environment: {}), box);
+    expect(iosHome(temp: '/elsewhere', environment: {'HOME': '/h'}), '/h');
+    expect(() => iosHome(temp: '/elsewhere', environment: {}), throwsStateError);
+  });
 }

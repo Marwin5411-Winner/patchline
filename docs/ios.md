@@ -1,6 +1,6 @@
 # iOS
 
-**State: the whole path works on Android, on the same engine and Dart code iOS would use. Nothing has run on an iPhone yet.** That last step needs a Mac and is described under [On a Mac](#on-a-mac).
+**State: patches run on an iPhone.** On an iPhone 15 Pro Max (iOS 27.2.1) the example app installed a patch, ran it on the next launch, went back to the compiled code after a rollback, and then took a second patch. The fuller test (forged and damaged patches, store updates) has only run on Android, on the same engine and Dart code. Nothing has been through App Store review.
 
 ## Why iOS is different
 
@@ -57,7 +57,25 @@ Everything the device does in that test is Dart, and is the code an iPhone would
 - where files are kept (`Library/Application Support/patchline`);
 - reading the app's version from `Info.plist` in the app bundle.
 
-Not tested anywhere: an iOS build, an iPhone, App Store review.
+### On an iPhone
+
+Done once by hand, with a development-signed build made by `tools/ios-build.sh` on an Intel Mac (Xcode 26.0) and the server on the same network. What the server counted after each launch:
+
+| Launch | Before it | Server saw |
+|---|---|---|
+| 1 | nothing published | a check from the store build |
+| 2 | patch 1 pushed (9,844 bytes) | `install` for patch 1 |
+| 3 | | a check from a device running patch 1, `launch_ok` |
+| 4 | patch 1 rolled back | `rollback` for patch 1 |
+| 5 | | a check from the store build |
+| 6 | patch 2 pushed | `install` for patch 2 |
+| 7 | | a check from a device running patch 2, `launch_ok` |
+
+The screen showed the patched text after launch 3. The app was 51 MB: 41 MB of compiled Dart code and a 10 MB engine.
+
+The first try failed with "no HOME directory": Dart has no environment variables on iOS. The SDK now finds the app's container from the temporary directory.
+
+Not tested on an iPhone: forged or damaged patches, a patch that fails to start, a store update, a distribution-signed build. Not tested anywhere: App Store review.
 
 ## Use it in an app
 
@@ -89,12 +107,12 @@ Keep everything the app does at start-up inside the function given to `boot()`, 
 
 ## On a Mac
 
-Not yet run. `tools/ios-build.sh` does these steps:
+`tools/ios-build.sh` does these steps:
 
 1. Get a master-channel Flutter and note its commit. `PATCHLINE_FLUTTER` points at it.
 2. Replace the iOS release engine in Flutter's cache (`bin/cache/artifacts/engine/ios-release`: `Flutter.xcframework` and `gen_snapshot_arm64`) with the ones from `…/flutter_infra_release/flutter/<engine>/ios-release-ddm/artifacts.zip`.
 3. `patchline bytecode host -source . -out host/` writes `interface.yaml` (what patches may call) and `host.dill` (what they are compiled against). Keep the directory with the release.
-4. `flutter build ipa --release --extra-front-end-options=--dynamic-interface=<host>/interface.yaml`, with the same `--dart-define` values as step 3.
+4. `flutter build ipa --release --extra-front-end-options=--dynamic-interface=<host>/interface.yaml`, with the same `--dart-define` values as step 3. Set `PATCHLINE_IOS_TARGET=ios` to build a `Runner.app` for a device in place of an archive.
 5. `patchline release create -app … -platform ios -bytecode-host host/`.
 
 Then for each patch, from the changed source, on any machine (not only a Mac):
@@ -104,13 +122,13 @@ patchline bytecode module -source . -host host/ -out patch.bytecode
 patchline patch push -app … -platform ios -version 1.4.0+12 -bytecode patch.bytecode -key patchline_private.key
 ```
 
-What is most likely to need fixing on the first try:
+Notes from the first run:
 
-- whether Flutter's iOS build passes `--dynamic-interface` through unchanged, and whether Xcode's build re-downloads the stock engine;
-- code signing of the replaced `Flutter.xcframework`;
-- the interpreter in an iOS release build. iOS forbids generating machine code at run time, and an interpreter does not need to, but it has only been seen running on Android.
-
-The first test on an iPhone is the example app: build it with `PL_BYTECODE=true`, push a patch that changes `PL_LABEL`, and look for the new text on the second launch.
+- Flutter passes `--dynamic-interface` through unchanged and the Xcode build keeps the replaced engine.
+- The replaced `Flutter.xcframework` signs like the stock one.
+- Over SSH the login keychain is locked, and signing fails with `errSecInternalComponent`. Build in the Mac's desktop session, or with `--no-codesign` and sign afterwards.
+- The provisioning profile must include the device. Without an account in Xcode it cannot add one itself.
+- An app that reaches a server on the local network needs `NSLocalNetworkUsageDescription` in `Info.plist`.
 
 ## Open questions
 

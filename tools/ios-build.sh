@@ -1,9 +1,8 @@
 #!/bin/sh
 # Builds an iOS app that takes Patchline bytecode patches. Run on a Mac.
 #
-# NOT YET RUN ON A MAC. Each step is what the Android build that is tested
-# does (internal/bytecode/android.go), translated to how Flutter builds iOS.
-# Expect to fix details the first time; see docs/ios.md.
+# Used for the iPhone test in docs/ios.md. PATCHLINE_IOS_TARGET=ios builds a
+# Runner.app for a device in place of an archive.
 #
 #   PATCHLINE_FLUTTER=~/flutter-master tools/ios-build.sh APP_DIR HOST_DIR \
 #       [--define K=V ...] [-- extra `flutter build ipa` arguments]
@@ -17,7 +16,7 @@
 # on PATH.
 set -eu
 
-[ $# -ge 2 ] || { sed -n '2,17p' "$0"; exit 2; }
+[ $# -ge 2 ] || { sed -n '2,16p' "$0"; exit 2; }
 app=$(cd "$1" && pwd); shift
 mkdir -p "$1"; host=$(cd "$1" && pwd); shift
 flutter_root=${PATCHLINE_FLUTTER:?set PATCHLINE_FLUTTER to a Flutter master checkout}
@@ -64,7 +63,7 @@ patchline bytecode host -source "$app" -out "$host" -flutter "$flutter_root" $ho
 #    unused.
 cd "$app"
 # shellcheck disable=SC2086
-"$flutter" build ipa --release $build_args \
+"$flutter" build "${PATCHLINE_IOS_TARGET:-ipa}" --release $build_args \
   "--extra-front-end-options=--dynamic-interface=$host/interface.yaml" "$@"
 
 cat <<EOF
