@@ -26,9 +26,11 @@ Uint8List signingPayload({
   required String sha256Hex,
   required int size,
 }) {
-  return Uint8List.fromList(utf8.encode(
-    '$signatureDomain\n$appId\n$releaseVersion\n$platform\n$arch\n$number\n$sha256Hex\n$size\n',
-  ));
+  return Uint8List.fromList(
+    utf8.encode(
+      '$signatureDomain\n$appId\n$releaseVersion\n$platform\n$arch\n$number\n$sha256Hex\n$size\n',
+    ),
+  );
 }
 
 /// A hybrid public key: `patchline-pub-v1:<base64 Ed25519>:<base64 ML-DSA-65>`.

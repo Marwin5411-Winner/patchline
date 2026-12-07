@@ -32,6 +32,8 @@ class PatchStore(context: Context) {
         var bootAttempts: Int = 0,
         val bad: MutableSet<Int> = mutableSetOf(),
         var unreportedFailure: Int = 0,
+        var okSeen: Int = 0,
+        var unreportedOk: Int = 0,
     )
 
     /** The store build's version in Flutter's `name+code` form, e.g. `1.4.2+57`. */
@@ -73,6 +75,8 @@ class PatchStore(context: Context) {
                 bootAttempts = json.optInt("boot_attempts"),
                 bad = (0 until bad.length()).map { bad.getInt(it) }.toMutableSet(),
                 unreportedFailure = json.optInt("unreported_failure"),
+                okSeen = json.optInt("ok_seen"),
+                unreportedOk = json.optInt("unreported_ok"),
             )
         } catch (e: Exception) {
             return fresh()
@@ -93,6 +97,8 @@ class PatchStore(context: Context) {
             .put("boot_attempts", state.bootAttempts)
             .put("bad", JSONArray(state.bad.sorted()))
             .put("unreported_failure", state.unreportedFailure)
+            .put("ok_seen", state.okSeen)
+            .put("unreported_ok", state.unreportedOk)
         val tmp = File(root, "state.json.tmp")
         tmp.writeText(json.toString())
         if (!tmp.renameTo(stateFile)) {
@@ -101,17 +107,19 @@ class PatchStore(context: Context) {
         }
     }
 
+    /** The patch a process should load: its number and library path. */
+    class Boot(val number: Int, val path: String)
+
     /**
-     * Called once per process before the Flutter engine starts. Returns the
-     * patched library to load, or null to run the store build.
+     * Decides what this process loads. Returns null for the store build.
      *
-     * Each call counts as a boot attempt; [markLaunchOk] clears the count. A
-     * patch that is booted [MAX_BOOT_ATTEMPTS] times without the app reporting
-     * a good launch is treated as crashing: it is removed and never installed
-     * again on this device.
+     * A patch that has been launched [MAX_BOOT_ATTEMPTS] times without the app
+     * reporting a good launch is treated as crashing: it is removed here and
+     * never installed again on this device. This does not count a launch;
+     * [noteLaunch] does.
      */
     @Synchronized
-    fun bootLibraryPath(): String? {
+    fun resolveBoot(): Boot? {
         val state = load()
         if (state.current == 0) return null
         val lib = libraryFile(state.current)
@@ -130,16 +138,43 @@ class PatchStore(context: Context) {
             save(state)
             return null
         }
+        return Boot(state.current, lib.canonicalPath)
+    }
+
+    /**
+     * Counts one launch of the app's UI with patch [number] loaded.
+     * [markLaunchOk] clears the count.
+     */
+    @Synchronized
+    fun noteLaunch(number: Int) {
+        val state = load()
+        if (number == 0 || state.current != number) return
         state.bootAttempts++
         save(state)
-        return lib.canonicalPath
     }
 
     @Synchronized
-    fun markLaunchOk() {
+    fun markLaunchOk(running: Int) {
         val state = load()
+        var changed = false
         if (state.bootAttempts != 0) {
             state.bootAttempts = 0
+            changed = true
+        }
+        // The first good launch of each patch is reported to the server once.
+        if (running != 0 && running == state.current && state.okSeen != running) {
+            state.okSeen = running
+            state.unreportedOk = running
+            changed = true
+        }
+        if (changed) save(state)
+    }
+
+    @Synchronized
+    fun ackLaunchOk() {
+        val state = load()
+        if (state.unreportedOk != 0) {
+            state.unreportedOk = 0
             save(state)
         }
     }
@@ -160,6 +195,7 @@ class PatchStore(context: Context) {
         target.parentFile?.deleteRecursively()
         target.parentFile?.mkdirs()
         check(staged.renameTo(target)) { "could not move patch into place" }
+        target.setReadOnly()
         // Switch to the new patch before removing the old one, so a crash here
         // never leaves the state pointing at a deleted file.
         state.current = number
@@ -188,7 +224,7 @@ class PatchStore(context: Context) {
     }
 
     @Synchronized
-    fun info(): Map<String, Any> {
+    fun info(running: Int): Map<String, Any> {
         val state = load()
         save(state) // persists a newly generated client id
         tmpDir.mkdirs()
@@ -197,6 +233,8 @@ class PatchStore(context: Context) {
             "client_id" to state.clientId,
             "arch" to arch,
             "current" to state.current,
+            "running" to running,
+            "unreported_ok" to state.unreportedOk,
             "bad" to state.bad.sorted(),
             "unreported_failure" to state.unreportedFailure,
             "tmp_dir" to tmpDir.absolutePath,
@@ -204,6 +242,6 @@ class PatchStore(context: Context) {
     }
 
     companion object {
-        const val MAX_BOOT_ATTEMPTS = 2
+        const val MAX_BOOT_ATTEMPTS = 3
     }
 }

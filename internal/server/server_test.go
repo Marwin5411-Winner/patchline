@@ -21,6 +21,7 @@ const token = "test-admin-token-0123456789"
 type fixture struct {
 	t    *testing.T
 	ts   *httptest.Server
+	srv  *Server
 	priv *signing.PrivateKey
 	pub  *signing.PublicKey
 	app  string
@@ -32,14 +33,15 @@ func newFixture(t *testing.T) *fixture {
 	if err != nil {
 		t.Fatal(err)
 	}
-	ts := httptest.NewServer(New(st, token, "").Handler())
+	srv := New(st, token, "")
+	ts := httptest.NewServer(srv.Handler())
 	t.Cleanup(ts.Close)
 
 	pubText, privText, err := signing.GenerateKey()
 	if err != nil {
 		t.Fatal(err)
 	}
-	f := &fixture{t: t, ts: ts}
+	f := &fixture{t: t, ts: ts, srv: srv}
 	f.priv, _ = signing.ParsePrivateKey(privText)
 	f.pub, _ = signing.ParsePublicKey(pubText)
 
@@ -264,5 +266,93 @@ func TestEventsAreCounted(t *testing.T) {
 	f.admin("GET", "/v1/admin/apps/"+f.app+relPath+"/patches", nil, 200, &patches)
 	if len(patches) != 1 || patches[0].Events["install"] != 2 {
 		t.Fatalf("install count = %v, want 2", patches)
+	}
+}
+
+func TestDraftCanBeDeletedAndItsNumberIsNotReused(t *testing.T) {
+	f := newFixture(t)
+	base := "/v1/admin/apps/" + f.app + relPath
+	var created struct{ Number int }
+	f.admin("POST", base+"/patches", nil, 201, &created)
+	f.admin("DELETE", fmt.Sprintf("%s/patches/%d", base, created.Number), nil, 204, nil)
+	f.admin("DELETE", fmt.Sprintf("%s/patches/%d", base, created.Number), nil, 404, nil)
+
+	if n := f.push([]byte("v2"), 100); n != created.Number+1 {
+		t.Fatalf("patch number %d was reused or skipped: got %d", created.Number, n)
+	}
+	// A published patch is rolled back, not deleted.
+	f.admin("DELETE", fmt.Sprintf("%s/patches/%d", base, created.Number+1), nil, 409, nil)
+}
+
+func TestReleaseKeepsItsFingerprint(t *testing.T) {
+	f := newFixture(t)
+	fp := map[string]string{"engine/arm64": sum([]byte("engine")), "assets": sum([]byte("assets"))}
+	f.admin("POST", "/v1/admin/apps/"+f.app+"/releases", map[string]any{
+		"version": "2.0.0+2", "platform": "android", "base": map[string]string{"arm64": sum([]byte("b"))}, "fingerprint": fp,
+	}, 201, nil)
+	var got struct {
+		Fingerprint map[string]string
+		Base        map[string]string
+	}
+	f.admin("GET", "/v1/admin/apps/"+f.app+"/releases/android/2.0.0+2", nil, 200, &got)
+	if got.Fingerprint["engine/arm64"] != fp["engine/arm64"] || got.Fingerprint["assets"] != fp["assets"] || got.Base["arm64"] == "" {
+		t.Fatalf("got %+v", got)
+	}
+	f.admin("POST", "/v1/admin/apps/"+f.app+"/releases", map[string]any{
+		"version": "3.0.0+3", "platform": "android", "base": map[string]string{"arm64": sum([]byte("b"))},
+		"fingerprint": map[string]string{"assets": "not a digest"},
+	}, 400, nil)
+}
+
+func TestEventCountsSurviveARestart(t *testing.T) {
+	dir := t.TempDir()
+	st, err := store.Open(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	st.Update(func(s *store.State) error {
+		s.Apps = append(s.Apps, &store.App{ID: "app_x", Releases: []*store.Release{{
+			Version: "1.0.0+1", Platform: "android", Patches: []*store.Patch{{Number: 1}},
+		}}})
+		return nil
+	})
+	count := func(s *store.Store) error {
+		return s.Count(func(st *store.State) error {
+			p := st.App("app_x").Release("android", "1.0.0+1").Patch(1)
+			if p.Events == nil {
+				p.Events = map[string]int64{}
+			}
+			p.Events["install"]++
+			return nil
+		})
+	}
+	read := func() int64 {
+		s, err := store.Open(dir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var n int64
+		s.View(func(st *store.State) error {
+			n = st.App("app_x").Release("android", "1.0.0+1").Patch(1).Events["install"]
+			return nil
+		})
+		return n
+	}
+	count(st)
+	count(st)
+	if n := read(); n != 0 {
+		t.Fatalf("counts reached the disk before a flush: %d", n)
+	}
+	if err := st.Flush(); err != nil {
+		t.Fatal(err)
+	}
+	if n := read(); n != 2 {
+		t.Fatalf("after flush: %d, want 2", n)
+	}
+	// A failed admin change reloads from disk; pending counts must survive it.
+	count(st)
+	st.Update(func(*store.State) error { return fmt.Errorf("refused") })
+	if n := read(); n != 3 {
+		t.Fatalf("a failed update lost a pending count: %d, want 3", n)
 	}
 }

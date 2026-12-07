@@ -1,0 +1,62 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>CFBundleName</key>
+	<string>Démo ทดสอบ</string>
+	<key>CFBundleShortVersionString</key>
+	<string>2.3.1</string>
+	<key>CFBundleVersion</key>
+	<string>417</string>
+	<key>LSRequiresIPhoneOS</key>
+	<true/>
+	<key>MinimumOSVersion</key>
+	<string>13.0</string>
+	<key>UIRequiredDeviceCapabilities</key>
+	<array>
+		<string>arm64</string>
+	</array>
+	<key>n</key>
+	<integer>5</integer>
+	<key>pad000</key>
+	<string>v0</string>
+	<key>pad001</key>
+	<string>v1</string>
+	<key>pad002</key>
+	<string>v2</string>
+	<key>pad003</key>
+	<string>v3</string>
+	<key>pad004</key>
+	<string>v4</string>
+	<key>pad005</key>
+	<string>v5</string>
+	<key>pad006</key>
+	<string>v6</string>
+	<key>pad007</key>
+	<string>v7</string>
+	<key>pad008</key>
+	<string>v8</string>
+	<key>pad009</key>
+	<string>v9</string>
+	<key>pad010</key>
+	<string>v10</string>
+	<key>pad011</key>
+	<string>v11</string>
+	<key>pad012</key>
+	<string>v12</string>
+	<key>pad013</key>
+	<string>v13</string>
+	<key>pad014</key>
+	<string>v14</string>
+	<key>pad015</key>
+	<string>v15</string>
+	<key>pad016</key>
+	<string>v16</string>
+	<key>pad017</key>
+	<string>v17</string>
+	<key>pad018</key>
+	<string>v18</string>
+	<key>pad019</key>
+	<string>v19</string>
+</dict>
+</plist>

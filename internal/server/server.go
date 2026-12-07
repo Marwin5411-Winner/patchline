@@ -3,16 +3,17 @@
 package server
 
 import (
-	"crypto/rand"
-	"crypto/subtle"
-	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"net/http"
+	"slices"
 	"strconv"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"time"
 
 	"patchline/internal/protocol"
@@ -31,7 +32,15 @@ type Server struct {
 	adminToken string
 	publicURL  string
 	mux        *http.ServeMux
+	// checks holds update-check counts that have not reached the store yet.
+	// The check handler is the hot path, so it only bumps a counter here.
+	checks sync.Map // checkKey -> *atomic.Int64
 }
+
+type checkKey struct{ app, platform, version, day, patch string }
+
+// checkDays is how many days of check counts a release keeps.
+const checkDays = 30
 
 // New builds the API. publicURL is the base address devices use to download
 // artifacts (for example a CDN in front of this server); if empty, the
@@ -46,13 +55,25 @@ func New(st *store.Store, adminToken, publicURL string) *Server {
 	const rel = "/v1/admin/apps/{app}/releases/{platform}/{version}"
 	s.mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, _ *http.Request) { writeJSON(w, 200, map[string]bool{"ok": true}) })
 
-	s.mux.HandleFunc("POST /v1/admin/apps", s.admin(s.createApp))
-	s.mux.HandleFunc("GET /v1/admin/apps", s.admin(s.listApps))
-	s.mux.HandleFunc("POST /v1/admin/apps/{app}/releases", s.admin(s.createRelease))
-	s.mux.HandleFunc("POST "+rel+"/patches", s.admin(s.createPatch))
-	s.mux.HandleFunc("GET "+rel+"/patches", s.admin(s.listPatches))
-	s.mux.HandleFunc("PUT "+rel+"/patches/{number}/artifacts/{arch}", s.admin(s.uploadArtifact))
-	s.mux.HandleFunc("PATCH "+rel+"/patches/{number}", s.admin(s.updatePatch))
+	s.mux.HandleFunc("GET /v1/admin/whoami", s.admin(roleRead, s.whoami))
+	s.mux.HandleFunc("POST /v1/admin/apps", s.admin(roleRoot, s.createApp))
+	s.mux.HandleFunc("GET /v1/admin/apps", s.admin(roleRead, s.listApps))
+	s.mux.HandleFunc("GET /v1/admin/apps/{app}", s.admin(roleRead, s.getApp))
+	s.mux.HandleFunc("PATCH /v1/admin/apps/{app}", s.admin(roleAdmin, s.updateApp))
+	s.mux.HandleFunc("DELETE /v1/admin/apps/{app}", s.admin(roleRoot, s.deleteApp))
+	s.mux.HandleFunc("GET /v1/admin/apps/{app}/audit", s.admin(roleRead, s.audit))
+	s.mux.HandleFunc("POST /v1/admin/apps/{app}/tokens", s.admin(roleAdmin, s.createToken))
+	s.mux.HandleFunc("GET /v1/admin/apps/{app}/tokens", s.admin(roleAdmin, s.listTokens))
+	s.mux.HandleFunc("DELETE /v1/admin/apps/{app}/tokens/{token}", s.admin(roleAdmin, s.deleteToken))
+
+	s.mux.HandleFunc("GET /v1/admin/apps/{app}/releases", s.admin(roleRead, s.listReleases))
+	s.mux.HandleFunc("POST /v1/admin/apps/{app}/releases", s.admin(rolePublish, s.createRelease))
+	s.mux.HandleFunc("GET "+rel, s.admin(roleRead, s.getRelease))
+	s.mux.HandleFunc("POST "+rel+"/patches", s.admin(rolePublish, s.createPatch))
+	s.mux.HandleFunc("DELETE "+rel+"/patches/{number}", s.admin(rolePublish, s.deletePatch))
+	s.mux.HandleFunc("GET "+rel+"/patches", s.admin(roleRead, s.listPatches))
+	s.mux.HandleFunc("PUT "+rel+"/patches/{number}/artifacts/{arch}", s.admin(rolePublish, s.uploadArtifact))
+	s.mux.HandleFunc("PATCH "+rel+"/patches/{number}", s.admin(rolePublish, s.updatePatch))
 
 	s.mux.HandleFunc("POST /v1/patches/check", s.check)
 	s.mux.HandleFunc("POST /v1/events", s.event)
@@ -107,17 +128,6 @@ func readJSON(w http.ResponseWriter, r *http.Request, v any) error {
 	return nil
 }
 
-func (s *Server) admin(h http.HandlerFunc) http.HandlerFunc {
-	return func(w http.ResponseWriter, r *http.Request) {
-		got, ok := strings.CutPrefix(r.Header.Get("Authorization"), "Bearer ")
-		if !ok || subtle.ConstantTimeCompare([]byte(got), []byte(s.adminToken)) != 1 {
-			writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "missing or wrong admin token"})
-			return
-		}
-		h(w, r)
-	}
-}
-
 // releaseRef reads and validates the {app}/{platform}/{version} path values.
 func releaseRef(r *http.Request) (app, platform, version string, err error) {
 	app, platform, version = r.PathValue("app"), r.PathValue("platform"), r.PathValue("version")
@@ -161,67 +171,13 @@ func findPatch(st *store.State, r *http.Request) (*store.App, *store.Release, *s
 
 // --- admin ---
 
-func (s *Server) createApp(w http.ResponseWriter, r *http.Request) {
-	var req struct {
-		Name      string `json:"name"`
-		PublicKey string `json:"public_key"`
-	}
-	if err := readJSON(w, r, &req); err != nil {
-		writeErr(w, err)
-		return
-	}
-	req.Name = strings.TrimSpace(req.Name)
-	if req.Name == "" || len(req.Name) > 100 {
-		writeErr(w, fail(http.StatusBadRequest, "name is required (max 100 characters)"))
-		return
-	}
-	if _, err := signing.ParsePublicKey(req.PublicKey); err != nil {
-		writeErr(w, fail(http.StatusBadRequest, "public_key: %v", err))
-		return
-	}
-	id := make([]byte, 8)
-	if _, err := rand.Read(id); err != nil {
-		writeErr(w, err)
-		return
-	}
-	app := &store.App{
-		ID:        "app_" + hex.EncodeToString(id),
-		Name:      req.Name,
-		PublicKey: strings.TrimSpace(req.PublicKey),
-		CreatedAt: time.Now().UTC(),
-	}
-	if err := s.store.Update(func(st *store.State) error {
-		st.Apps = append(st.Apps, app)
-		return nil
-	}); err != nil {
-		writeErr(w, err)
-		return
-	}
-	writeJSON(w, http.StatusCreated, map[string]string{"id": app.ID, "name": app.Name})
-}
-
-func (s *Server) listApps(w http.ResponseWriter, _ *http.Request) {
-	type item struct {
-		ID       string `json:"id"`
-		Name     string `json:"name"`
-		Releases int    `json:"releases"`
-	}
-	out := []item{}
-	s.store.View(func(st *store.State) error {
-		for _, a := range st.Apps {
-			out = append(out, item{a.ID, a.Name, len(a.Releases)})
-		}
-		return nil
-	})
-	writeJSON(w, http.StatusOK, out)
-}
-
 func (s *Server) createRelease(w http.ResponseWriter, r *http.Request) {
 	var req struct {
 		Version        string            `json:"version"`
 		Platform       string            `json:"platform"`
 		FlutterVersion string            `json:"flutter_version"`
 		Base           map[string]string `json:"base"`
+		Fingerprint    map[string]string `json:"fingerprint"`
 	}
 	if err := readJSON(w, r, &req); err != nil {
 		writeErr(w, err)
@@ -242,6 +198,16 @@ func (s *Server) createRelease(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
+	if len(req.Fingerprint) > 64 {
+		writeErr(w, fail(http.StatusBadRequest, "fingerprint has too many entries"))
+		return
+	}
+	for key, sum := range req.Fingerprint {
+		if len(key) == 0 || len(key) > 64 || !protocol.ValidSHA256(sum) {
+			writeErr(w, fail(http.StatusBadRequest, "fingerprint[%q] must be a lowercase hex sha256", key))
+			return
+		}
+	}
 	err := s.store.Update(func(st *store.State) error {
 		a := st.App(appID)
 		if a == nil {
@@ -255,8 +221,10 @@ func (s *Server) createRelease(w http.ResponseWriter, r *http.Request) {
 			Platform:       req.Platform,
 			FlutterVersion: req.FlutterVersion,
 			Base:           req.Base,
+			Fingerprint:    req.Fingerprint,
 			CreatedAt:      time.Now().UTC(),
 		})
+		a.Log(who(r).Name, "release.create", req.Platform+" "+req.Version)
 		return nil
 	})
 	if err != nil {
@@ -274,22 +242,44 @@ func (s *Server) createPatch(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, err)
 		return
 	}
+	// The body is optional: {"note": "..."} describes the patch for people.
+	var req struct {
+		Note string `json:"note"`
+	}
+	if r.ContentLength != 0 {
+		if err := readJSON(w, r, &req); err != nil && !errors.Is(err, io.EOF) {
+			writeErr(w, err)
+			return
+		}
+	}
+	req.Note = strings.TrimSpace(req.Note)
+	if len(req.Note) > 500 {
+		writeErr(w, fail(http.StatusBadRequest, "note is too long (max 500 characters)"))
+		return
+	}
 	var number int
 	err = s.store.Update(func(st *store.State) error {
-		_, rel, err := findRelease(st, app, platform, version)
+		a, rel, err := findRelease(st, app, platform, version)
 		if err != nil {
 			return err
 		}
+		// Never reuse a number: a deleted draft may have left signatures for
+		// it behind on the publisher's side.
+		number = rel.LastPatch
 		for _, p := range rel.Patches {
 			number = max(number, p.Number)
 		}
 		number++
+		rel.LastPatch = number
 		rel.Patches = append(rel.Patches, &store.Patch{
 			Number:    number,
 			Artifacts: map[string]store.Artifact{},
 			Events:    map[string]int64{},
 			CreatedAt: time.Now().UTC(),
+			Note:      req.Note,
+			CreatedBy: who(r).Name,
 		})
+		a.Log(who(r).Name, "patch.create", fmt.Sprintf("%s %s #%d", platform, version, number))
 		return nil
 	})
 	if err != nil {
@@ -297,6 +287,53 @@ func (s *Server) createPatch(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusCreated, map[string]int{"number": number})
+}
+
+func (s *Server) getRelease(w http.ResponseWriter, r *http.Request) {
+	app, platform, version, err := releaseRef(r)
+	if err != nil {
+		writeErr(w, err)
+		return
+	}
+	var out map[string]any
+	err = s.store.View(func(st *store.State) error {
+		_, rel, err := findRelease(st, app, platform, version)
+		if err != nil {
+			return err
+		}
+		out = map[string]any{
+			"version": rel.Version, "platform": rel.Platform, "flutter_version": rel.FlutterVersion,
+			"base": maps.Clone(rel.Base), "fingerprint": maps.Clone(rel.Fingerprint), "patches": len(rel.Patches),
+		}
+		return nil
+	})
+	if err != nil {
+		writeErr(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, out)
+}
+
+// deletePatch removes a patch that was never published, so a failed push
+// does not leave an empty patch behind. Its number is not reused.
+func (s *Server) deletePatch(w http.ResponseWriter, r *http.Request) {
+	err := s.store.Update(func(st *store.State) error {
+		a, rel, p, err := findPatch(st, r)
+		if err != nil {
+			return err
+		}
+		if p.RolloutPercent > 0 || p.RolledBack || len(p.Events) > 0 {
+			return fail(http.StatusConflict, "patch %d has been published; roll it back instead", p.Number)
+		}
+		rel.Patches = slices.DeleteFunc(rel.Patches, func(x *store.Patch) bool { return x == p })
+		a.Log(who(r).Name, "patch.delete", fmt.Sprintf("%s %s #%d", rel.Platform, rel.Version, p.Number))
+		return nil
+	})
+	if err != nil {
+		writeErr(w, err)
+		return
+	}
+	w.WriteHeader(http.StatusNoContent)
 }
 
 func (s *Server) listPatches(w http.ResponseWriter, r *http.Request) {
@@ -397,14 +434,20 @@ func (s *Server) uploadArtifact(w http.ResponseWriter, r *http.Request) {
 
 	art := store.Artifact{SHA256: blob.SHA256, Size: blob.Size, Signatures: sigs, Format: format}
 	err = s.store.Update(func(st *store.State) error {
-		_, _, p, err := findPatch(st, r)
+		a, rel, p, err := findPatch(st, r)
 		if err != nil {
 			return err
 		}
 		if p.RolloutPercent > 0 {
 			return fail(http.StatusConflict, "patch %d is already published; create a new patch instead", p.Number)
 		}
+		// Deleting an app removes blobs nothing refers to. If that ran
+		// between the commit above and here, the file is gone.
+		if !s.store.HasBlob(art.SHA256) {
+			return fail(http.StatusConflict, "the upload was removed by a concurrent change; send it again")
+		}
 		p.Artifacts[arch] = art
+		a.Log(who(r).Name, "patch.upload", fmt.Sprintf("%s %s #%d %s", rel.Platform, rel.Version, p.Number, arch))
 		return nil
 	})
 	if err != nil {
@@ -429,17 +472,28 @@ func (s *Server) updatePatch(w http.ResponseWriter, r *http.Request) {
 	}
 	var out store.Patch
 	err := s.store.Update(func(st *store.State) error {
-		_, _, p, err := findPatch(st, r)
+		a, rel, p, err := findPatch(st, r)
 		if err != nil {
 			return err
 		}
+		ref := fmt.Sprintf("%s %s #%d", rel.Platform, rel.Version, p.Number)
 		if req.RolloutPercent != nil {
 			if *req.RolloutPercent > 0 && len(p.Artifacts) == 0 {
 				return fail(http.StatusConflict, "patch %d has no artifacts yet", p.Number)
 			}
+			if p.RolloutPercent != *req.RolloutPercent {
+				a.Log(who(r).Name, "patch.rollout", fmt.Sprintf("%s %d%% -> %d%%", ref, p.RolloutPercent, *req.RolloutPercent))
+			}
 			p.RolloutPercent = *req.RolloutPercent
 		}
 		if req.RolledBack != nil {
+			if p.RolledBack != *req.RolledBack {
+				action := "patch.rollback"
+				if !*req.RolledBack {
+					action = "patch.restore"
+				}
+				a.Log(who(r).Name, action, ref)
+			}
 			p.RolledBack = *req.RolledBack
 		}
 		out = store.Patch{Number: p.Number, RolloutPercent: p.RolloutPercent, RolledBack: p.RolledBack, CreatedAt: p.CreatedAt}
@@ -477,6 +531,13 @@ func (s *Server) check(w http.ResponseWriter, r *http.Request) {
 		if rel == nil {
 			return nil // unknown release: nothing to offer
 		}
+		// Count by the patch the device runs. The number comes from the
+		// device, so anything that is not a real patch shares one bucket.
+		running := "other"
+		if req.PatchNumber == 0 || rel.Patch(req.PatchNumber) != nil {
+			running = strconv.Itoa(req.PatchNumber)
+		}
+		s.countCheck(checkKey{a.ID, rel.Platform, rel.Version, time.Now().UTC().Format(time.DateOnly), running})
 		var best *store.Patch
 		for _, p := range rel.Patches {
 			if p.RolledBack {
@@ -538,7 +599,7 @@ func (s *Server) event(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, fail(http.StatusBadRequest, "invalid event"))
 		return
 	}
-	err := s.store.Update(func(st *store.State) error {
+	err := s.store.Count(func(st *store.State) error {
 		_, rel, err := findRelease(st, ev.AppID, ev.Platform, ev.ReleaseVersion)
 		if err != nil {
 			return err
@@ -577,4 +638,57 @@ func (s *Server) blob(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Type", "application/octet-stream")
 	w.Header().Set("Cache-Control", "public, max-age=31536000, immutable")
 	http.ServeContent(w, r, "", time.Time{}, io.ReadSeeker(f))
+}
+
+func (s *Server) countCheck(k checkKey) {
+	n, ok := s.checks.Load(k)
+	if !ok {
+		n, _ = s.checks.LoadOrStore(k, new(atomic.Int64))
+	}
+	n.(*atomic.Int64).Add(1)
+}
+
+// FlushStats moves the check counts gathered since the last call into the
+// store, and drops days older than checkDays. Call it before Store.Flush.
+func (s *Server) FlushStats() {
+	pending := map[checkKey]int64{}
+	today := time.Now().UTC().Format(time.DateOnly)
+	s.checks.Range(func(k, v any) bool {
+		key := k.(checkKey)
+		if n := v.(*atomic.Int64).Swap(0); n > 0 {
+			pending[key] = n
+		} else if key.day != today {
+			s.checks.Delete(k) // a finished day; nothing more will arrive
+		}
+		return true
+	})
+	if len(pending) == 0 {
+		return
+	}
+	oldest := time.Now().UTC().AddDate(0, 0, -checkDays).Format(time.DateOnly)
+	s.store.Count(func(st *store.State) error {
+		for k, n := range pending {
+			a := st.App(k.app)
+			if a == nil {
+				continue
+			}
+			rel := a.Release(k.platform, k.version)
+			if rel == nil {
+				continue
+			}
+			if rel.Checks == nil {
+				rel.Checks = map[string]map[string]int64{}
+			}
+			if rel.Checks[k.day] == nil {
+				rel.Checks[k.day] = map[string]int64{}
+			}
+			rel.Checks[k.day][k.patch] += n
+			for day := range rel.Checks {
+				if day < oldest {
+					delete(rel.Checks, day)
+				}
+			}
+		}
+		return nil
+	})
 }

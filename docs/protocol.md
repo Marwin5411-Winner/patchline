@@ -6,7 +6,7 @@ types are in `internal/protocol`; the Dart side is `sdk/flutter/lib/src/protocol
 ## Model
 
 - **App**: an id (`app_…`) and the hybrid public key that its patches must be signed with.
-- **Release**: one store build, identified by app, platform and version (`1.4.2+57`). It records the SHA-256 of the shipped artifact for each architecture.
+- **Release**: one store build, identified by app, platform and version (`1.4.2+57`). It records the SHA-256 of the shipped artifact for each architecture, and a fingerprint of the rest of the build.
 - **Patch**: a numbered replacement for a release. It has one artifact per architecture, a rollout percentage, and a rolled-back flag.
 
 A patch belongs to exactly one release. When the app is updated from the store, the device deletes every patch it holds.
@@ -85,21 +85,28 @@ The artifact. Content-addressed and immutable, so it can sit behind a CDN.
  "patch_number": 3, "type": "install"}
 ```
 
-`type` is one of `download`, `install`, `launch_ok`, `launch_fail`, `rollback`. The server keeps a count per patch.
+`type` is one of `download`, `install`, `launch_ok`, `launch_fail`, `rollback`. The server keeps a count per patch. A device sends `launch_ok` once per patch, the first time the app reports a good launch with it, and `launch_fail` once when it gives up on a patch. Comparing the two with `install` shows whether a rollout is healthy.
 
-## Admin API (`Authorization: Bearer <admin token>`)
+Counts are held in memory and written to disk every few seconds, so a crash of the server can lose the most recent ones.
 
-| Request | Purpose |
+## Admin API
+
+The calls, tokens and roles are in [api.md](api.md).
+
+A patch is published by setting its rollout above 0. After that its artifacts cannot be replaced; a fix is a new patch. Patch numbers are never reused, even after a draft is deleted, because signatures name the number.
+
+### Fingerprint
+
+A patch replaces one file, so the build it comes from must match the release in everything else. The fingerprint is a map of digests the CLI computes from the APK or bundle:
+
+| Key | Covers |
 |---|---|
-| `POST /v1/admin/apps` | Create an app: `{"name", "public_key"}` |
-| `GET /v1/admin/apps` | List apps |
-| `POST /v1/admin/apps/{app}/releases` | Create a release: `{"version", "platform", "flutter_version", "base": {"arm64": "<sha256>"}}` |
-| `POST …/releases/{platform}/{version}/patches` | Reserve the next patch number (unpublished) |
-| `PUT …/patches/{n}/artifacts/{arch}` | Upload an artifact; signatures in `X-Patchline-Signature-Ed25519` and `X-Patchline-Signature-Mldsa65` |
-| `PATCH …/patches/{n}` | `{"rollout_percent": 0-100}` and/or `{"rolled_back": true}` |
-| `GET …/patches` | List patches with event counts |
+| `engine/<arch>` | `libflutter.so` |
+| `native/<arch>` | every other native library |
+| `dex` | `classes*.dex` |
+| `assets` | `assets/flutter_assets/**` |
 
-A patch is published by setting its rollout above 0. After that its artifacts cannot be replaced; a fix is a new patch.
+Each digest is SHA-256 over the sorted lines `<name>\0<sha256 of the file>\n`. The server stores the map and does not interpret it. `patch push` fetches it and refuses a build that differs (an engine difference always; the others unless `-allow-changes`).
 
 ## Rollout bucketing
 
@@ -113,6 +120,24 @@ A patch is published by setting its rollout above 0. After that its artifacts ca
 <filesDir>/patchline/tmp/
 ```
 
-At start-up the host activity passes `--aot-shared-library-name=<path>` to the Flutter loader, which loads that file ahead of the bundled `libapp.so` and falls back to the bundled one if it cannot be loaded. The loader only accepts a `.so` under the app's `filesDir`.
+At start-up the SDK passes `--aot-shared-library-name=<path>` to the Flutter loader, which loads that file ahead of the bundled `libapp.so` and falls back to the bundled one if it cannot be loaded. The loader only accepts a `.so` under the app's `filesDir`. The SDK does this from `Application.onCreate` (`PatchlineApplication` or `PatchlineBoot.init`), so every engine in the process runs the same code; `PatchlineBoot.apply` in the activity is the fallback for apps that cannot change their Application.
 
-Each start with a patch counts as a boot attempt; the app clears the count by calling `markLaunchOk()`. A patch started twice without that call is deleted and never installed again on that device.
+What a process loads is decided once, when it starts. Each start of the app's UI with a patch loaded counts as a launch; the app clears the count by calling `markLaunchOk()`. A patch launched three times without that call is deleted and never installed again on that device. Processes started in the background without UI are not counted.
+
+## Bytecode patches
+
+iOS does not let an app load machine code, so a patch for iOS is Dart bytecode that an interpreter inside the app runs ([ios.md](ios.md)). The protocol is the same, with these values:
+
+- `arch` is `bytecode`. The file is the same for every device of a release.
+- The release's `base["bytecode"]` is the SHA-256 of the kernel file the build's patches are compiled against (`host.dill`). The CLI refuses to push a patch compiled against another one.
+- There is no fingerprint: the patch does not come from a rebuilt app package.
+
+On the device everything is done in Dart and is the same on iOS and Android:
+
+```
+<root>/state.json
+<root>/patches/<number>/module.bytecode
+<root>/tmp/
+```
+
+`<root>` is `Library/Application Support/patchline` on iOS and `<filesDir>/patchline/bytecode` on Android. `Patchline.boot()` reads the installed patch at start-up, checks it against the SHA-256 recorded when it was installed, and loads it; the patch's copy of the app's `main()` then runs instead of the compiled one. The launch counter works as above. A patch the interpreter cannot load is removed on that launch and reported as a failure, and the compiled code runs.

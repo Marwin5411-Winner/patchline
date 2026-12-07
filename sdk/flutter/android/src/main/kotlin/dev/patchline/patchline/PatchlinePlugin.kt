@@ -21,8 +21,9 @@ class PatchlinePlugin : FlutterPlugin, MethodCallHandler {
     override fun onMethodCall(call: MethodCall, result: Result) {
         try {
             when (call.method) {
-                "getInfo" -> result.success(store.info())
-                "markLaunchOk" -> { store.markLaunchOk(); result.success(null) }
+                "getInfo" -> result.success(store.info(PatchlineBoot.runningPatch))
+                "markLaunchOk" -> { store.markLaunchOk(PatchlineBoot.runningPatch); result.success(null) }
+                "ackLaunchOk" -> { store.ackLaunchOk(); result.success(null) }
                 "ackFailure" -> { store.ackFailure(); result.success(null) }
                 "uninstall" -> { store.uninstall(); result.success(null) }
                 "verifyMldsa65" -> {

@@ -1,0 +1,7 @@
+name: dynamic_modules
+description: "The Dart SDK's loader for bytecode modules, vendored so an app can depend on it."
+publish_to: none
+version: 0.0.1
+
+environment:
+  sdk: ^3.12.0-0

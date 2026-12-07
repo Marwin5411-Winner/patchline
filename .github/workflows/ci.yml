@@ -1,0 +1,97 @@
+name: ci
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+      - run: go vet ./...
+      - run: go test ./...
+      - uses: subosito/flutter-action@v2
+        with:
+          channel: stable
+      - name: SDK tests
+        working-directory: sdk/flutter
+        run: |
+          flutter pub get
+          flutter analyze
+          flutter test
+
+  # Builds the example app for iOS on the interpreter engine, and a bytecode
+  # patch for it. This checks that the build works on a Mac; it cannot show
+  # that the result runs, which needs an iPhone (docs/ios.md).
+  ios-build:
+    runs-on: macos-latest
+    timeout-minutes: 60
+    env:
+      # The Flutter master commit the bytecode path was tested with on Android.
+      FLUTTER_COMMIT: 9655a9692efa16b85f845ab1e04331f3bbf1d4c3
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+      - name: Patchline CLI
+        run: |
+          go build -o "$RUNNER_TEMP/bin/patchline" ./cmd/patchline
+          echo "$RUNNER_TEMP/bin" >> "$GITHUB_PATH"
+      - name: Flutter master at the pinned commit
+        run: |
+          git clone --filter=blob:none https://github.com/flutter/flutter.git "$RUNNER_TEMP/flutter"
+          git -C "$RUNNER_TEMP/flutter" checkout "$FLUTTER_COMMIT"
+          "$RUNNER_TEMP/flutter/bin/flutter" --version
+          echo "PATCHLINE_FLUTTER=$RUNNER_TEMP/flutter" >> "$GITHUB_ENV"
+      - name: Add an iOS project to the example app
+        working-directory: sdk/flutter/example
+        run: |
+          "$PATCHLINE_FLUTTER/bin/flutter" create --platforms=ios --org dev.patchline --project-name patchline_example .
+      - name: Build the app on the interpreter engine
+        run: |
+          tools/ios-build.sh sdk/flutter/example "$RUNNER_TEMP/host" \
+            --define PL_SERVER=https://patches.example.com \
+            --define PL_APP_ID=app_0000000000000000 \
+            --define PL_LABEL=store \
+            --define PL_BYTECODE=true \
+            -- --no-codesign
+      - name: Build a patch for it
+        run: |
+          patchline bytecode module -source sdk/flutter/example -host "$RUNNER_TEMP/host" \
+            -out "$RUNNER_TEMP/host/patch.bytecode" \
+            -define PL_SERVER=https://patches.example.com \
+            -define PL_APP_ID=app_0000000000000000 \
+            -define PL_LABEL=patched \
+            -define PL_BYTECODE=true
+      - name: What was built
+        if: always()
+        run: |
+          ls -l "$RUNNER_TEMP/host" || true
+          app=$(find sdk/flutter/example/build/ios -name Runner.app -type d | head -1)
+          echo "app: $app"
+          if [ -n "$app" ]; then
+            du -sh "$app" "$app"/Frameworks/*.framework
+            # The interpreter engine names its bytecode loader; the stock one does not.
+            if strings "$app/Frameworks/Flutter.framework/Flutter" | grep -q "bytecode magic"; then
+              echo "engine: has the bytecode interpreter"
+            else
+              echo "::warning::the engine in the app does not mention bytecode: the stock engine may have been used"
+            fi
+          fi
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: ios-host
+          path: |
+            ${{ runner.temp }}/host/host.json
+            ${{ runner.temp }}/host/interface.yaml
+            ${{ runner.temp }}/host/patch.bytecode
