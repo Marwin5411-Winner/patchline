@@ -165,3 +165,7 @@ The phone reaches the server through `adb reverse`, so USB is enough; no shared 
 - **Full files.** A patch is the whole `libapp.so` (a few MB to tens of MB). Binary diffs are not built.
 - **Tokens, not users.** There is no sign-in and no dashboard yet.
 - **Rollout and rollback are not signed.** See `docs/protocol.md`.
+
+## License
+
+Apache License 2.0, see [LICENSE](LICENSE). `sdk/dynamic_modules` comes from the Dart SDK and keeps its own BSD licence ([sdk/dynamic_modules/LICENSE](sdk/dynamic_modules/LICENSE)).
